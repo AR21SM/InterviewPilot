@@ -134,7 +134,6 @@ export const CanvasRevealEffect = ({
   const isRunningRef = useRef<boolean>(false);
   const fadeTimeoutRef = useRef<NodeJS.Timeout | null>(null);
 
-  // Latest props refs to avoid rebuilding WebGL context on prop changes
   const propsRef = useRef({
     animationSpeed,
     opacities,
@@ -176,7 +175,6 @@ export const CanvasRevealEffect = ({
 
     gl.useProgram(program);
 
-    // Quad geometry: 2 triangles as triangle strip covering [-1, 1]
     const positionBuffer = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
     gl.bufferData(
@@ -189,7 +187,6 @@ export const CanvasRevealEffect = ({
     gl.enableVertexAttribArray(aPositionLoc);
     gl.vertexAttribPointer(aPositionLoc, 2, gl.FLOAT, false, 0, 0);
 
-    // Uniform locations
     const uResolutionLoc = gl.getUniformLocation(program, "u_resolution");
     const uTimeLoc = gl.getUniformLocation(program, "u_time");
     const uOpacitiesLoc = gl.getUniformLocation(program, "u_opacities");
@@ -244,7 +241,6 @@ export const CanvasRevealEffect = ({
       gl.uniform1f(uDotSizeLoc, p.dotSize);
       gl.uniform1f(uSpeedLoc, p.animationSpeed);
 
-      // Prepare 6 colors uniform
       const colorsArray: number[][] = [];
       if (p.colors.length === 1) {
         for (let i = 0; i < 6; i++) colorsArray.push(p.colors[0]);
@@ -319,9 +315,12 @@ export const CanvasRevealEffect = ({
       startLoop();
     }
 
-    // Expose controller for prop changes
-    (container as any).__startLoop = startLoop;
-    (container as any).__stopLoop = stopLoop;
+    const controlledContainer = container as HTMLDivElement & {
+      __startLoop?: () => void;
+      __stopLoop?: () => void;
+    };
+    controlledContainer.__startLoop = startLoop;
+    controlledContainer.__stopLoop = stopLoop;
 
     return () => {
       if (fadeTimeoutRef.current) clearTimeout(fadeTimeoutRef.current);
@@ -331,21 +330,21 @@ export const CanvasRevealEffect = ({
       if (positionBuffer) gl.deleteBuffer(positionBuffer);
       if (program) gl.deleteProgram(program);
     };
-  }, []);
+  }, [isActive]);
 
-  // React to isActive changes without reinitializing WebGL context
   useEffect(() => {
-    const container = containerRef.current;
+    const container = containerRef.current as
+      | (HTMLDivElement & {
+          __startLoop?: () => void;
+          __stopLoop?: () => void;
+        })
+      | null;
     if (!container) return;
 
     if (isActive) {
-      if (typeof (container as any).__startLoop === "function") {
-        (container as any).__startLoop();
-      }
+      container.__startLoop?.();
     } else {
-      if (typeof (container as any).__stopLoop === "function") {
-        (container as any).__stopLoop();
-      }
+      container.__stopLoop?.();
     }
   }, [isActive]);
 

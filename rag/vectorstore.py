@@ -19,7 +19,6 @@ from .models import InterviewCard
 
 logger = logging.getLogger(__name__)
 
-# Global singleton embedding model to ensure single load per process
 _global_embeddings: HuggingFaceEmbeddings | None = None
 
 
@@ -28,11 +27,18 @@ def get_local_embeddings(model_name: str = "BAAI/bge-small-en-v1.5") -> HuggingF
     global _global_embeddings
     if _global_embeddings is None:
         logger.info(f"Loading local embedding model: {model_name}")
-        _global_embeddings = HuggingFaceEmbeddings(
-            model_name=model_name,
-            model_kwargs={"device": "cpu"},
-            encode_kwargs={"normalize_embeddings": True},
-        )
+        try:
+            _global_embeddings = HuggingFaceEmbeddings(
+                model_name=model_name,
+                model_kwargs={"device": "cpu", "local_files_only": True, "token": False},
+                encode_kwargs={"normalize_embeddings": True},
+            )
+        except Exception:
+            _global_embeddings = HuggingFaceEmbeddings(
+                model_name=model_name,
+                model_kwargs={"device": "cpu", "token": False},
+                encode_kwargs={"normalize_embeddings": True},
+            )
     return _global_embeddings
 
 
@@ -40,7 +46,7 @@ class VectorStoreManager:
     """Manages ChromaDB vector store for interview cards with local embeddings and hash-based cache validity."""
 
     COLLECTION_NAME = "interview_cards_bge"
-    INDEX_VERSION = 1
+    INDEX_VERSION = 2
 
     def __init__(
         self,

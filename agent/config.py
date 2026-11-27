@@ -21,12 +21,10 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # LiveKit Configuration
     livekit_url: str = Field(default="", description="LiveKit server WebSocket URL")
     livekit_api_key: str = Field(default="", description="LiveKit API key")
     livekit_api_secret: str = Field(default="", description="LiveKit API secret")
 
-    # Groq Configuration (LLM, STT & TTS)
     groq_api_key: str = Field(default="", description="Groq API key")
     groq_llm_model: str = Field(
         default="openai/gpt-oss-120b",
@@ -45,19 +43,16 @@ class Settings(BaseSettings):
         description="Groq Orpheus voice name",
     )
 
-    # Local RAG Embedding Configuration
     embedding_model: str = Field(
         default="BAAI/bge-small-en-v1.5",
         description="Local HuggingFace embedding model name",
     )
 
-    # RAG Persistence
     chroma_persist_dir: str = Field(
         default="./data/chroma",
         description="ChromaDB persistence directory",
     )
 
-    # Application Settings
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = Field(default="INFO")
     debug: bool = Field(default=False)
 

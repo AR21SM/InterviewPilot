@@ -32,7 +32,7 @@ jobs:
         run: uv run ruff check .
 
       - name: Run Mypy Typecheck
-        run: uv run mypy agent/config.py agent/models.py agent/session_state.py agent/evaluator.py agent/llm_provider.py agent/main.py rag/models.py rag/ingest.py rag/vectorstore.py rag/retriever.py tests/test_cards.py tests/test_config.py tests/test_evaluator.py tests/test_retriever.py tests/test_session_state.py
+        run: uv run mypy agent/config.py agent/models.py agent/session_state.py agent/evaluator.py agent/llm_provider.py agent/main.py rag/models.py rag/ingest.py rag/vectorstore.py rag/context_store.py rag/retriever.py tests/test_cards.py tests/test_config.py tests/test_evaluator.py tests/test_retriever.py tests/test_session_state.py tests/test_context_rag.py
 
       - name: Run Pytest
         env:

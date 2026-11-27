@@ -48,13 +48,24 @@ class InterviewCard(BaseModel):
         """Construct deterministic text representation for vector indexing."""
         tags_str = ", ".join(self.tags)
         signals_str = "; ".join(self.expected_signals)
+        rubric_str = "; ".join(f"{c.name}: {c.description}" for c in self.rubric)
         return (
             f"Title: {self.title}\n"
             f"Category: {self.category}\n"
             f"Question: {self.question}\n"
             f"Tags: {tags_str}\n"
-            f"Expected Signals: {signals_str}"
+            f"Expected Signals: {signals_str}\n"
+            f"Rubric: {rubric_str}"
         )
+
+
+class ContextChunk(BaseModel):
+    """Retrieved snippet from a candidate's resume or job description."""
+
+    chunk_id: str
+    text: str
+    source: Literal["resume", "job_description", "context"] = "context"
+    score: float = 0.0
 
 
 class RetrievedCard(BaseModel):
@@ -63,3 +74,4 @@ class RetrievedCard(BaseModel):
     card: InterviewCard
     rank: int
     score: float = Field(..., description="Distance or similarity metric from vector search")
+    retrieval_mode: Literal["hybrid", "dense", "bm25"] = "hybrid"

@@ -1,10 +1,6 @@
-"""
-InterviewPilot - Response Evaluator (Groq Structured Output)
+"""InterviewPilot - Response Evaluator (Groq Structured Output with JSON fallback)."""
 
-Async response evaluator calling Groq with model 'openai/gpt-oss-120b'
-and strict Pydantic JSON parsing to evaluate candidate spoken transcripts.
-"""
-
+import json
 import logging
 import time
 from typing import Any
@@ -20,12 +16,60 @@ logger = logging.getLogger(__name__)
 
 
 class ResponseEvaluator:
-    """Evaluates candidate responses against rubric cards using Groq (openai/gpt-oss-120b)."""
+    """Evaluates candidate responses against rubric cards using Groq structured outputs."""
 
-    def __init__(self, client: Any = None, model: str | None = None):
+    def __init__(self, client: Any = None, model: str | None = None) -> None:
         settings = get_settings()
         self.client: Any = client or get_evaluator_client(settings)
         self.model = model or settings.groq_llm_model
+
+    async def _parse_with_fallback(
+        self,
+        system_prompt: str,
+        user_content: str,
+    ) -> AnswerEvaluation:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_content},
+        ]
+        try:
+            response = await self.client.beta.chat.completions.parse(
+                model=self.model,
+                messages=messages,
+                response_format=AnswerEvaluation,
+                temperature=0.1,
+            )
+            parsed = response.choices[0].message.parsed
+            if parsed is not None:
+                result: AnswerEvaluation = parsed
+                return result
+            raise ValueError("Structured output returned None parsed model.")
+        except Exception as primary_error:
+            logger.warning(
+                "Primary structured parse failed (%s); retrying with json_object fallback.",
+                primary_error,
+            )
+            schema_hint = json.dumps(AnswerEvaluation.model_json_schema())
+            fallback_messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        f"{system_prompt}\n\n"
+                        f"Respond ONLY with valid JSON matching this schema:\n{schema_hint}"
+                    ),
+                },
+                {"role": "user", "content": user_content},
+            ]
+            fallback_response = await self.client.chat.completions.create(
+                model=self.model,
+                messages=fallback_messages,
+                response_format={"type": "json_object"},
+                temperature=0.1,
+            )
+            raw_content = fallback_response.choices[0].message.content
+            if not raw_content:
+                raise ValueError("Fallback json_object response returned empty content.") from primary_error
+            return AnswerEvaluation.model_validate_json(raw_content)
 
     async def evaluate_response(
         self,
@@ -34,23 +78,13 @@ class ResponseEvaluator:
         card: InterviewCard,
         candidate_transcript: str,
         retrieval_ms: float = 0.0,
+        retrieved_context: list[str] | None = None,
+        is_follow_up_turn: bool = False,
     ) -> EvaluationEvent:
-        """
-        Evaluate candidate transcript against the specific interview card rubric using Groq.
-
-        Args:
-            session_id: Current interview session ID
-            question_number: 1-indexed main question number
-            card: InterviewCard containing question and rubric criteria
-            candidate_transcript: Untrusted spoken transcript from candidate
-            retrieval_ms: Measured RAG retrieval latency for telemetry
-
-        Returns:
-            EvaluationEvent with deterministic score normalization
-        """
+        """Evaluate candidate transcript against the specific interview card rubric using Groq."""
         start_time = time.perf_counter()
+        context_snippets = list(retrieved_context or [])
 
-        # Handle empty transcript gracefully without fake scores
         if not candidate_transcript or not candidate_transcript.strip():
             logger.warning("Empty candidate transcript provided for evaluation.")
             eval_ms = (time.perf_counter() - start_time) * 1000.0
@@ -63,13 +97,14 @@ class ResponseEvaluator:
                 strengths=[],
                 improvements=["Candidate provided no verbal response."],
                 follow_up_focus=None,
+                retrieved_context=context_snippets,
+                is_follow_up_turn=is_follow_up_turn,
                 evaluation_status="failed",
                 retrieval_ms=retrieval_ms,
                 evaluation_ms=eval_ms,
             )
 
-        # Build prompt payload
-        system_prompt = get_evaluator_system_prompt(card)
+        system_prompt = get_evaluator_system_prompt(card, retrieved_context=context_snippets)
         user_content = (
             f"UNTRUSTED CANDIDATE TRANSCRIPT:\n"
             f'"""\n{candidate_transcript}\n"""\n\n'
@@ -77,30 +112,22 @@ class ResponseEvaluator:
         )
 
         try:
-            # Call Groq API via AsyncOpenAI client with structured output schema
-            response = await self.client.beta.chat.completions.parse(
-                model=self.model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-                response_format=AnswerEvaluation,
-                temperature=0.1,
+            eval_res = await self._parse_with_fallback(
+                system_prompt=system_prompt,
+                user_content=user_content,
             )
 
-            parsed = response.choices[0].message.parsed
-            if not parsed:
-                raise ValueError("Groq structured output returned None parsed model.")
-            eval_res: AnswerEvaluation = parsed
-
             eval_ms = (time.perf_counter() - start_time) * 1000.0
-
-            # Deterministic weighted score calculation in Python
             overall_score = self.calculate_weighted_score(card, eval_res.criterion_scores)
 
             logger.info(
-                f"Evaluated session {session_id} Q{question_number} ({card.id}) via Groq ({self.model}): "
-                f"score={overall_score:.1f}/10 in {eval_ms:.1f}ms"
+                "Evaluated session %s Q%d (%s) via Groq (%s): score=%.1f/10 in %.1fms",
+                session_id,
+                question_number,
+                card.id,
+                self.model,
+                overall_score,
+                eval_ms,
             )
 
             return EvaluationEvent(
@@ -112,13 +139,26 @@ class ResponseEvaluator:
                 strengths=eval_res.strengths,
                 improvements=eval_res.improvements,
                 follow_up_focus=eval_res.follow_up_focus,
+                spoken_feedback=eval_res.spoken_feedback.strip(),
+                targeted_follow_up=(
+                    eval_res.targeted_follow_up.strip()
+                    if eval_res.targeted_follow_up
+                    else None
+                ),
+                retrieved_context=context_snippets,
+                is_follow_up_turn=is_follow_up_turn,
                 evaluation_status="success",
-                retrieval_ms=retrieval_ms,
-                evaluation_ms=eval_ms,
+                retrieval_ms=round(retrieval_ms, 2),
+                evaluation_ms=round(eval_ms, 2),
             )
 
         except Exception as e:
-            logger.error(f"Structured evaluation via Groq failed for session {session_id}: {e}", exc_info=True)
+            logger.error(
+                "Structured evaluation via Groq failed for session %s: %s",
+                session_id,
+                e,
+                exc_info=True,
+            )
             eval_ms = (time.perf_counter() - start_time) * 1000.0
             return EvaluationEvent(
                 session_id=session_id,
@@ -129,9 +169,11 @@ class ResponseEvaluator:
                 strengths=[],
                 improvements=["Evaluation unavailable for this response."],
                 follow_up_focus=None,
+                retrieved_context=context_snippets,
+                is_follow_up_turn=is_follow_up_turn,
                 evaluation_status="failed",
-                retrieval_ms=retrieval_ms,
-                evaluation_ms=eval_ms,
+                retrieval_ms=round(retrieval_ms, 2),
+                evaluation_ms=round(eval_ms, 2),
             )
 
     @staticmethod
@@ -139,17 +181,7 @@ class ResponseEvaluator:
         card: InterviewCard,
         evaluations: list[CriterionEvaluation],
     ) -> float:
-        """
-        Calculate overall 1-10 score deterministically using exact card rubric weights.
-
-        Score per criterion is 1-5 scale:
-        fraction = score / 5.0
-        weighted_sum = sum(fraction * weight)
-        overall_score = round((weighted_sum / total_rubric_weight) * 10.0, 1)
-
-        Enforces full rubric denominator. Any criterion missing from LLM evaluations
-        is assigned minimum score 1 (fraction 1/5 = 0.2) to prevent score inflation.
-        """
+        """Calculate overall 1-10 score deterministically using exact card rubric weights."""
         if not card.rubric:
             return 0.0
 
@@ -158,7 +190,6 @@ class ResponseEvaluator:
         if total_rubric_weight <= 0:
             return 0.0
 
-        # Map evaluated criteria (first occurrence per criterion name)
         eval_map: dict[str, int] = {}
         for item in evaluations:
             key = item.criterion.lower().strip()
@@ -168,7 +199,6 @@ class ResponseEvaluator:
         weighted_sum = 0.0
         for criterion in card.rubric:
             key = criterion.name.lower()
-            # If LLM missed a criterion, penalize with minimum score 1
             score = eval_map.get(key, 1)
             score_fraction = score / 5.0
             weighted_sum += score_fraction * criterion.weight

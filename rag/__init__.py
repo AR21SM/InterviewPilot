@@ -1,18 +1,16 @@
-"""
-InterviewPilot - RAG Pipeline
+"""InterviewPilot - RAG Pipeline."""
 
-Structured interview card loading, vector storage, and card retrieval interface.
-"""
-
+from .context_store import CandidateContextStore, bm25_rank, chunk_document
 from .ingest import CardIngestor
 from .models import (
+    ContextChunk,
     ExperienceLevel,
     InterviewCard,
     InterviewCategory,
     RetrievedCard,
     RubricCriterion,
 )
-from .retriever import CardRetriever
+from .retriever import CardRetriever, RetrievalMode
 from .vectorstore import VectorStoreManager
 
 __all__ = [
@@ -20,7 +18,12 @@ __all__ = [
     "ExperienceLevel",
     "RubricCriterion",
     "InterviewCard",
+    "ContextChunk",
     "RetrievedCard",
+    "RetrievalMode",
+    "CandidateContextStore",
+    "bm25_rank",
+    "chunk_document",
     "CardIngestor",
     "VectorStoreManager",
     "CardRetriever",

@@ -2,13 +2,14 @@
 Unit tests for structured evaluation and weighted score calculations.
 """
 
-from unittest.mock import MagicMock
+import json
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from openai import AsyncOpenAI
 
 from agent.evaluator import ResponseEvaluator
-from agent.models import CriterionEvaluation
+from agent.models import AnswerEvaluation, CriterionEvaluation
 from rag.models import InterviewCard, RubricCriterion
 
 
@@ -27,7 +28,6 @@ def test_deterministic_weighted_score_calculation() -> None:
         ],
     )
 
-    # Case 1: Perfect 5/5 scores -> 10.0 / 10
     evals_perfect = [
         CriterionEvaluation(criterion="ownership", score=5, evidence="Perfect ownership snippet"),
         CriterionEvaluation(criterion="impact", score=5, evidence="Perfect impact snippet"),
@@ -35,8 +35,6 @@ def test_deterministic_weighted_score_calculation() -> None:
     score_perfect = ResponseEvaluator.calculate_weighted_score(card, evals_perfect)
     assert score_perfect == 10.0
 
-    # Case 2: Mixed scores (ownership: 3/5, impact: 5/5)
-    # fraction: 3/5*0.6 + 5/5*0.4 = 0.36 + 0.40 = 0.76 -> 7.6 / 10
     evals_mixed = [
         CriterionEvaluation(criterion="ownership", score=3, evidence="Some ownership"),
         CriterionEvaluation(criterion="impact", score=5, evidence="Great impact"),
@@ -44,8 +42,6 @@ def test_deterministic_weighted_score_calculation() -> None:
     score_mixed = ResponseEvaluator.calculate_weighted_score(card, evals_mixed)
     assert score_mixed == 7.6
 
-    # Case 3: Minimum 1/5 scores -> 2.0 / 10
-    # fraction: 1/5*0.6 + 1/5*0.4 = 0.2 -> 2.0 / 10
     evals_min = [
         CriterionEvaluation(criterion="ownership", score=1, evidence="No ownership"),
         CriterionEvaluation(criterion="impact", score=1, evidence="No impact"),
@@ -69,9 +65,6 @@ def test_missing_criterion_penalized_in_weighted_score() -> None:
         ],
     )
 
-    # LLM returns ONLY ownership: 5/5, omitting impact completely
-    # Ownership: 5/5*0.5 = 0.5. Missing Impact: penalized as 1/5*0.5 = 0.1.
-    # Total fraction: 0.6 -> 6.0 / 10 (NOT 10.0!)
     evals_partial = [
         CriterionEvaluation(criterion="ownership", score=5, evidence="Great ownership"),
     ]
@@ -103,3 +96,52 @@ async def test_empty_transcript_failure_status() -> None:
 
     assert res.evaluation_status == "failed"
     assert res.overall_score == 0.0
+
+
+@pytest.mark.asyncio
+async def test_evaluator_falls_back_to_json_object_when_parse_fails() -> None:
+    """When structured parse raises, ResponseEvaluator retries cleanly using json_object mode."""
+    card = InterviewCard(
+        id="test_card",
+        category="technical",
+        title="LRU Cache",
+        levels=["mid"],
+        question="Design an LRU cache.",
+        tags=["cache"],
+        rubric=[
+            RubricCriterion(name="data_structure_choice", weight=0.5, description="HashMap + DLL"),
+            RubricCriterion(name="time_space_complexity", weight=0.5, description="O(1) get/put"),
+        ],
+    )
+
+    fallback_payload = AnswerEvaluation(
+        criterion_scores=[
+            CriterionEvaluation(criterion="data_structure_choice", score=4, evidence="HashMap + DLL"),
+            CriterionEvaluation(criterion="time_space_complexity", score=5, evidence="O(1) get and put"),
+        ],
+        strengths=["Exact O(1) complexity analysis"],
+        improvements=["Mention capacity=1 edge case"],
+        spoken_feedback="Strong data structure choice and complexity analysis.",
+        targeted_follow_up=None,
+    )
+
+    mock_client = MagicMock()
+    mock_client.beta.chat.completions.parse = AsyncMock(side_effect=RuntimeError("schema mismatch"))
+    fallback_msg = MagicMock()
+    fallback_msg.content = json.dumps(fallback_payload.model_dump())
+    fallback_resp = MagicMock()
+    fallback_resp.choices = [MagicMock(message=fallback_msg)]
+    mock_client.chat.completions.create = AsyncMock(return_value=fallback_resp)
+
+    evaluator = ResponseEvaluator(client=mock_client)
+    res = await evaluator.evaluate_response(
+        session_id="s_fallback",
+        question_number=1,
+        card=card,
+        candidate_transcript="Use a hash map pointing to doubly linked list nodes for O(1) get and put.",
+    )
+
+    assert res.evaluation_status == "success"
+    assert res.overall_score == 9.0
+    assert res.spoken_feedback == "Strong data structure choice and complexity analysis."
+    mock_client.chat.completions.create.assert_awaited_once()

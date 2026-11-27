@@ -1,39 +1,54 @@
+"""InterviewPilot - LiveKit real-time voice agent worker."""
+
 import asyncio
 import json
 import logging
 import os
+import re
+import threading
 import time
+from collections.abc import Awaitable, Callable, Coroutine
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
 
 from dotenv import load_dotenv
-from livekit import agents
+from livekit import agents, rtc
 from livekit.agents import (
     Agent,
     AgentSession,
     JobContext,
     RoomInputOptions,
-    UserInputTranscribedEvent,
+    StopResponse,
+    llm,
 )
 from livekit.plugins import groq, silero
 
-from rag import CardIngestor, CardRetriever, VectorStoreManager
+from rag import CandidateContextStore, CardIngestor, CardRetriever, VectorStoreManager
+from rag.models import InterviewCard
 
 from .config import get_settings
 from .evaluator import ResponseEvaluator
-from .llm_provider import create_interviewer_llm
-from .models import InterviewConfig, QuestionStartedEvent, fit_config_to_available_cards
+from .models import (
+    CriterionEvaluation,
+    EvaluationEvent,
+    InterviewConfig,
+    QuestionStartedEvent,
+    TranscriptEntryEvent,
+    fit_config_to_available_cards,
+)
 from .prompts import get_agent_system_prompt
 from .session_state import InterviewSessionState
 
-# Load environment variables from .env
 load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-# Global RAG singletons initialized once per worker process
 _ingestor: CardIngestor | None = None
 _vectorstore: VectorStoreManager | None = None
 _retriever: CardRetriever | None = None
+
+_SKIP_PHRASES = frozenset({"skip", "skip question", "next question", "pass", "pass question"})
+_MIN_VOICE_WORDS = 4
 
 
 def get_rag_pipeline() -> tuple[CardIngestor, VectorStoreManager, CardRetriever]:
@@ -57,38 +72,88 @@ def get_rag_pipeline() -> tuple[CardIngestor, VectorStoreManager, CardRetriever]
     return _ingestor, _vectorstore, _retriever
 
 
+def select_follow_up_prompt(card: InterviewCard, eval_event: EvaluationEvent) -> str | None:
+    """Choose the best follow-up question targeting the weakest rubric criterion."""
+    if eval_event.targeted_follow_up:
+        return eval_event.targeted_follow_up
+
+    if not card.follow_up_prompts or not eval_event.criteria:
+        return None
+
+    weakest: CriterionEvaluation = min(eval_event.criteria, key=lambda c: c.score)
+    rubric_desc = ""
+    for crit in card.rubric:
+        if crit.name.lower() == weakest.criterion.lower():
+            rubric_desc = crit.description
+            break
+
+    target_words = set(re.findall(r"[a-z]{3,}", f"{weakest.criterion.replace('_', ' ')} {rubric_desc}".lower()))
+    best_prompt = card.follow_up_prompts[0]
+    best_overlap = -1
+    for prompt in card.follow_up_prompts:
+        prompt_words = set(re.findall(r"[a-z]{3,}", prompt.lower()))
+        overlap = len(target_words & prompt_words)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_prompt = prompt
+    return best_prompt
+
+
+class InterviewAgent(Agent):
+    """Single-brain deterministic interview agent overriding LiveKit turn handling."""
+
+    def __init__(
+        self,
+        instructions: str,
+        on_answer: Callable[[str, str], Awaitable[None]],
+    ) -> None:
+        super().__init__(instructions=instructions)
+        self._on_answer = on_answer
+
+    async def on_user_turn_completed(
+        self,
+        turn_ctx: llm.ChatContext,
+        new_message: llm.ChatMessage,
+    ) -> None:
+        text = (new_message.text_content or "").strip()
+        if text:
+            await self._on_answer(text, "voice")
+        raise StopResponse()
+
+
 async def entrypoint(ctx: JobContext) -> None:
     """Main entrypoint for LiveKit voice agent room session."""
-    logger.info(f"Worker connected to room: {ctx.room.name}")
+    logger.info("Worker connected to room: %s", ctx.room.name)
     settings = get_settings()
 
-    # Connect to room audio
     await ctx.connect(auto_subscribe=agents.AutoSubscribe.AUDIO_ONLY)
 
-    # Wait for candidate participant to join
     participant = await ctx.wait_for_participant()
-    logger.info(f"Candidate participant joined: {participant.identity}")
+    logger.info("Candidate participant joined: %s", participant.identity)
 
-    # Read and validate participant metadata
     raw_config: dict[str, Any] = {}
     if participant.metadata:
         try:
             raw_config = json.loads(participant.metadata)
         except Exception as e:
-            logger.warning(f"Malformed participant metadata '{participant.metadata}', using defaults: {e}")
+            logger.warning("Malformed participant metadata '%s', using defaults: %s", participant.metadata, e)
 
     try:
         config = InterviewConfig.model_validate(raw_config)
     except Exception as e:
-        logger.warning(f"Invalid interview configuration, falling back to defaults: {e}")
+        logger.warning("Invalid interview configuration, falling back to defaults: %s", e)
         config = InterviewConfig()
 
     logger.info(
-        f"Session configuration: track='{config.interview_type}', level='{config.level}', "
-        f"questions={config.question_count}, role='{config.target_role}', topic='{config.focus_topic}'"
+        "Session configuration: track='%s', level='%s', questions=%d, role='%s', topic='%s', has_context=%s",
+        config.interview_type,
+        config.level,
+        config.question_count,
+        config.target_role,
+        config.focus_topic,
+        bool(config.candidate_context),
     )
 
-    # Initialize local RAG pipeline and session state
     ingestor, _, retriever = get_rag_pipeline()
     requested_question_count = config.question_count
     try:
@@ -101,75 +166,55 @@ async def entrypoint(ctx: JobContext) -> None:
         return
     if requested_question_count > available_question_count:
         logger.warning(
-            "Requested %d questions, but only %d cards are available for category '%s' "
-            "and level '%s'; shortening the session.",
+            "Requested %d questions, but only %d cards are available for category '%s' and level '%s'; shortening the session.",
             requested_question_count,
             available_question_count,
             config.interview_type,
             config.level,
         )
-    session_state = InterviewSessionState(session_id=ctx.room.name, config=config)
 
-    # Per-session turn lock: prevents concurrent evaluations for the same turn
-    # if rapid VAD events fire multiple final transcripts before the first completes.
-    _turn_lock = asyncio.Lock()
-    _last_transcript_created_at = 0.0
+    context_store: CandidateContextStore | None = None
+    if config.candidate_context:
+        context_store = CandidateContextStore(
+            text=config.candidate_context,
+            embedding_model=settings.embedding_model,
+        )
+        logger.info("Indexed %d candidate resume/JD context chunks.", len(context_store.chunks))
+
+    session_state = InterviewSessionState(session_id=ctx.room.name, config=config)
+    turn_lock = asyncio.Lock()
     event_loop = asyncio.get_running_loop()
     background_tasks: set[asyncio.Task[None]] = set()
 
-    # Retrieve initial question card, measuring retrieval latency
-    start_r = time.perf_counter()
-    retrieved_cards = retriever.retrieve_cards(
-        query=config.focus_topic or f"{config.interview_type} interview {config.level}",
-        category=config.interview_type,
-        level=config.level,
-        k=1,
-        exclude_ids=session_state.used_card_ids,
-    )
-    initial_retrieval_ms = (time.perf_counter() - start_r) * 1000.0
+    def retrieve_next_card() -> tuple[InterviewCard | None, float, list[str]]:
+        base_query = config.focus_topic or f"{config.interview_type} interview {config.level} {config.target_role or ''}".strip()
+        query = context_store.build_retrieval_query(base_query) if context_store else base_query
+        start_r = time.perf_counter()
+        retrieved_cards = retriever.retrieve_cards(
+            query=query,
+            category=config.interview_type,
+            level=config.level,
+            k=1,
+            exclude_ids=session_state.used_card_ids,
+            mode="hybrid",
+        )
+        elapsed_ms = (time.perf_counter() - start_r) * 1000.0
+        if not retrieved_cards:
+            return None, elapsed_ms, []
+        card = retrieved_cards[0].card
+        snippets: list[str] = []
+        if context_store and not context_store.is_empty:
+            snippets = [c.text for c in context_store.retrieve(f"{card.title} {card.question}", k=2)]
+        return card, elapsed_ms, snippets
 
-    if not retrieved_cards:
+    first_card, initial_retrieval_ms, initial_context = retrieve_next_card()
+    if first_card is None:
         logger.error("Failed to retrieve an available interview card.")
         return
 
-    first_card = retrieved_cards[0].card
-    session_state.advance_question(first_card)
-
-    # Instantiate evaluator (calls Groq with model settings.groq_llm_model)
+    session_state.advance_question(first_card, retrieval_ms=initial_retrieval_ms)
     evaluator = ResponseEvaluator()
 
-    # Assemble voice agent system instructions
-    system_prompt = get_agent_system_prompt(
-        interview_type=config.interview_type,
-        level=config.level,
-        target_role=config.target_role,
-        focus_topic=config.focus_topic,
-        current_question=first_card.question,
-    )
-
-    agent_instance = Agent(instructions=system_prompt)
-
-    # Create AgentSession using pure Groq stack (Whisper STT, GPT-OSS 120B LLM, Orpheus TTS)
-    stt_kwargs: dict[str, Any] = {"model": settings.groq_stt_model}
-    tts_kwargs: dict[str, Any] = {"model": settings.groq_tts_model, "voice": settings.groq_tts_voice}
-    if settings.groq_api_key:
-        stt_kwargs["api_key"] = settings.groq_api_key
-        tts_kwargs["api_key"] = settings.groq_api_key
-
-    session: Any = AgentSession(
-        vad=silero.VAD.load(),
-        stt=groq.STT(**stt_kwargs),
-        llm=create_interviewer_llm(settings),
-        tts=groq.TTS(**tts_kwargs),
-    )
-
-    await session.start(
-        agent=agent_instance,
-        room=ctx.room,
-        room_input_options=RoomInputOptions(),
-    )
-
-    # Function to stream JSON events to client via LiveKit data channel
     async def publish_event(event_data: dict[str, Any]) -> None:
         try:
             payload = json.dumps(event_data).encode("utf-8")
@@ -179,16 +224,15 @@ async def entrypoint(ctx: JobContext) -> None:
                     reliable=True,
                 )
         except Exception as e:
-            logger.error(f"Failed to publish data event to LiveKit room: {e}")
+            logger.error("Failed to publish data event to LiveKit room: %s", e)
 
-    async def conclude_session(message: str) -> None:
-        if session_state.has_ended:
-            return
-        final_report = session_state.build_final_report()
-        await publish_event(final_report.model_dump())
-        await session.say(message, allow_interruptions=True)
-
-    async def announce_question() -> None:
+    async def announce_question(
+        *,
+        question_text: str | None = None,
+        is_follow_up: bool = False,
+        retrieval_ms: float = 0.0,
+        retrieved_context: list[str] | None = None,
+    ) -> None:
         card = session_state.current_card
         if card is None:
             return
@@ -199,142 +243,236 @@ async def entrypoint(ctx: JobContext) -> None:
                 question_number=session_state.main_question_index,
                 question_count=config.question_count,
                 question_title=card.title,
-                question_text=card.question,
+                question_text=question_text or card.question,
+                rubric_criteria=[c.name for c in card.rubric],
+                is_follow_up=is_follow_up,
+                retrieval_ms=round(retrieval_ms, 2),
+                retrieved_context=list(retrieved_context or []),
             ).model_dump()
         )
 
-    # Initial spoken introduction & first question
-    greeting = (
-        f"Hello! Welcome to InterviewPilot. I'm Sarah, your AI interview coach. "
-        f"Today we'll conduct a {config.interview_type.replace('_', ' ')} interview "
-        f"for a {config.level} role. Let me begin with your first question."
-    )
-    await session.say(greeting, allow_interruptions=True)
-    await announce_question()
-    await session.say(first_card.question, allow_interruptions=True)
+    session_holder: dict[str, Any] = {}
 
-    # Background handler for processing spoken candidate responses
-    @session.on("user_input_transcribed")  # type: ignore[untyped-decorator]
-    def on_user_input(ev: UserInputTranscribedEvent) -> None:
-        if (
-            not ev.is_final
-            or not ev.transcript
-            or not session_state.current_card
-            or session_state.has_ended
-        ):
+    async def speak(text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+        active_session = session_holder.get("session")
+        if active_session is None:
+            await publish_event(TranscriptEntryEvent(speaker="agent", text=cleaned).model_dump())
+            return
+        try:
+            await active_session.say(cleaned, allow_interruptions=True)
+        except Exception as e:
+            logger.warning("TTS synthesis failed, falling back to text transcript: %s", e)
+            await publish_event(TranscriptEntryEvent(speaker="agent", text=cleaned).model_dump())
+
+    async def conclude_session(message: str) -> None:
+        if session_state.has_ended:
+            return
+        final_report = session_state.build_final_report()
+        await publish_event(final_report.model_dump())
+        await speak(message)
+
+    async def advance_to_next_or_conclude(transition_prefix: str = "") -> None:
+        if session_state.is_complete():
+            await conclude_session(
+                f"{transition_prefix} That concludes our mock interview. Your complete rubric report is ready on screen.".strip()
+            )
             return
 
-        transcript = ev.transcript.strip()
-        if not transcript:
+        next_card, next_retrieval_ms, next_context = retrieve_next_card()
+        if next_card is None:
+            logger.warning("No unused interview cards remain; ending the session early.")
+            await conclude_session(
+                "We have covered all available questions for this track. Your performance report is ready."
+            )
             return
 
-        async def process_evaluation() -> None:
-            nonlocal _last_transcript_created_at
+        session_state.advance_question(next_card, retrieval_ms=next_retrieval_ms)
+        await announce_question(
+            retrieval_ms=next_retrieval_ms,
+            retrieved_context=next_context,
+        )
+        lead = f"{transition_prefix} Moving to question {session_state.main_question_index}.".strip()
+        await speak(f"{lead} {next_card.question}")
 
-            # Acquire turn lock to prevent duplicate concurrent evaluations
-            # for the same transcribed segment. If another evaluation is already
-            # in flight, skip this duplicate event.
-            if _turn_lock.locked():
-                logger.debug("Turn evaluation already in progress; skipping duplicate event.")
+    async def handle_candidate_answer(transcript: str, source: str = "voice") -> None:
+        cleaned = transcript.strip()
+        if not cleaned or session_state.has_ended or not session_state.current_card:
+            return
+
+        lowered = cleaned.lower().rstrip(".!?")
+        if lowered in _SKIP_PHRASES:
+            async with turn_lock:
+                if not session_state.has_ended:
+                    await advance_to_next_or_conclude("No problem, skipping that one.")
+            return
+
+        if source == "voice" and len(cleaned.split()) < _MIN_VOICE_WORDS:
+            logger.info("Ignoring short voice utterance (%d words): '%s'", len(cleaned.split()), cleaned)
+            return
+
+        async with turn_lock:
+            if session_state.has_ended or not session_state.current_card:
                 return
 
-            async with _turn_lock:
-                if session_state.has_ended or ev.created_at <= _last_transcript_created_at:
-                    return
-                _last_transcript_created_at = ev.created_at
+            card = session_state.current_card
+            is_follow_up_turn = session_state.follow_up_used_for_current
+            cumulative_transcript = session_state.build_cumulative_transcript(cleaned)
 
-                card = session_state.current_card
-                if not card:
-                    return
+            retrieved_context: list[str] = []
+            context_retrieval_ms = 0.0
+            if context_store and not context_store.is_empty:
+                start_ctx = time.perf_counter()
+                retrieved_context = [
+                    c.text
+                    for c in context_store.retrieve(f"{card.title} {card.question} {cleaned}", k=2)
+                ]
+                context_retrieval_ms = (time.perf_counter() - start_ctx) * 1000.0
 
-                # Measure per-turn retrieval latency (use initial if first turn)
-                turn_retrieval_ms = initial_retrieval_ms if session_state.main_question_index == 1 else 0.0
+            turn_retrieval_ms = session_state.current_retrieval_ms + context_retrieval_ms
 
-                # Execute structured evaluation via Groq
-                eval_event = await evaluator.evaluate_response(
-                    session_id=session_state.session_id,
-                    question_number=session_state.main_question_index,
-                    card=card,
-                    candidate_transcript=transcript,
-                    retrieval_ms=turn_retrieval_ms,
-                )
+            eval_event = await evaluator.evaluate_response(
+                session_id=session_state.session_id,
+                question_number=session_state.main_question_index,
+                card=card,
+                candidate_transcript=cumulative_transcript,
+                retrieval_ms=turn_retrieval_ms,
+                retrieved_context=retrieved_context,
+                is_follow_up_turn=is_follow_up_turn,
+            )
 
-                # Record turn in session state
-                session_state.record_turn_evaluation(
-                    candidate_transcript=transcript,
-                    evaluation_event=eval_event,
-                    retrieval_ms=turn_retrieval_ms,
-                    evaluation_ms=eval_event.evaluation_ms,
-                )
+            session_state.record_turn_evaluation(
+                candidate_transcript=cleaned,
+                evaluation_event=eval_event,
+                retrieval_ms=turn_retrieval_ms,
+                evaluation_ms=eval_event.evaluation_ms,
+            )
 
-                # Stream answer_evaluated event to client
-                await publish_event(eval_event.model_dump())
+            await publish_event(eval_event.model_dump())
 
-                # Check for adaptive follow-up or next question progression
-                if (
-                    not session_state.follow_up_used_for_current
-                    and eval_event.evaluation_status == "success"
-                    and eval_event.criteria
-                ):
-                    weakest = min(eval_event.criteria, key=lambda c: c.score)
-                    if weakest.score <= 3 and card.follow_up_prompts:
+            feedback_prefix = eval_event.spoken_feedback
+            if (
+                not session_state.follow_up_used_for_current
+                and eval_event.evaluation_status == "success"
+                and eval_event.criteria
+            ):
+                weakest = min(eval_event.criteria, key=lambda c: c.score)
+                if weakest.score <= 3:
+                    follow_up_text = select_follow_up_prompt(card, eval_event)
+                    if follow_up_text:
                         session_state.follow_up_used_for_current = True
-                        # Select follow-up prompt matching weakest criterion if possible
-                        follow_up_text = card.follow_up_prompts[0]
-                        for prompt in card.follow_up_prompts:
-                            if weakest.criterion.lower() in prompt.lower():
-                                follow_up_text = prompt
-                                break
-                        logger.info(f"Asking adaptive follow-up targeting weakest criterion '{weakest.criterion}'")
-                        await session.say(follow_up_text, allow_interruptions=True)
+                        logger.info(
+                            "Asking adaptive follow-up targeting weakest criterion '%s' (score=%d/5)",
+                            weakest.criterion,
+                            weakest.score,
+                        )
+                        await announce_question(
+                            question_text=follow_up_text,
+                            is_follow_up=True,
+                            retrieval_ms=context_retrieval_ms,
+                            retrieved_context=retrieved_context,
+                        )
+                        spoken = f"{feedback_prefix} {follow_up_text}".strip() if feedback_prefix else follow_up_text
+                        await speak(spoken)
                         return
 
-                # Check if interview is complete (checked inside lock to prevent race)
-                if session_state.is_complete():
-                    await conclude_session(
-                        "That concludes our mock interview session! I've synthesized your detailed performance report. Excellent work today.",
+            await advance_to_next_or_conclude(feedback_prefix)
+
+    system_prompt = get_agent_system_prompt(
+        interview_type=config.interview_type,
+        level=config.level,
+        target_role=config.target_role,
+        focus_topic=config.focus_topic,
+        current_question=first_card.question,
+    )
+
+    agent_instance = InterviewAgent(
+        instructions=system_prompt,
+        on_answer=handle_candidate_answer,
+    )
+
+    stt_kwargs: dict[str, Any] = {"model": settings.groq_stt_model}
+    tts_kwargs: dict[str, Any] = {"model": settings.groq_tts_model, "voice": settings.groq_tts_voice}
+    if settings.groq_api_key:
+        stt_kwargs["api_key"] = settings.groq_api_key
+        tts_kwargs["api_key"] = settings.groq_api_key
+
+    session: Any = AgentSession(
+        vad=silero.VAD.load(),
+        stt=groq.STT(**stt_kwargs),
+        tts=groq.TTS(**tts_kwargs),
+        min_endpointing_delay=1.6,
+        max_endpointing_delay=4.5,
+        allow_interruptions=True,
+    )
+    session_holder["session"] = session
+
+    def spawn_task(coro: Coroutine[Any, Any, None]) -> None:
+        task: asyncio.Task[None] = event_loop.create_task(coro)
+        background_tasks.add(task)
+
+        def on_done(completed: asyncio.Task[None]) -> None:
+            background_tasks.discard(completed)
+            if completed.cancelled():
+                return
+            err = completed.exception()
+            if err is not None:
+                logger.error("Unhandled client command failure: %s", err, exc_info=err)
+
+        task.add_done_callback(on_done)
+
+    @ctx.room.on("data_received")
+    def on_data_received(packet: rtc.DataPacket) -> None:
+        try:
+            payload = json.loads(packet.data.decode("utf-8"))
+        except Exception:
+            return
+        if not isinstance(payload, dict):
+            return
+        msg_type = payload.get("type")
+
+        if msg_type == "end_session":
+            async def finish_early() -> None:
+                async with turn_lock:
+                    await conclude_session("Session ended. Your interview report is ready.")
+
+            event_loop.call_soon_threadsafe(lambda: spawn_task(finish_early()))
+        elif msg_type == "skip_question":
+            async def skip_now() -> None:
+                async with turn_lock:
+                    if not session_state.has_ended:
+                        await advance_to_next_or_conclude("Skipping to the next question.")
+
+            event_loop.call_soon_threadsafe(lambda: spawn_task(skip_now()))
+        elif msg_type == "client_text_answer":
+            answer_text = str(payload.get("text") or "").strip()
+            if answer_text:
+                async def process_typed() -> None:
+                    await publish_event(
+                        TranscriptEntryEvent(speaker="candidate", text=answer_text).model_dump()
                     )
-                else:
-                    # Retrieve next unused question card, measuring per-turn retrieval latency
-                    start_next = time.perf_counter()
-                    next_cards = retriever.retrieve_cards(
-                        query=config.focus_topic or config.interview_type,
-                        category=config.interview_type,
-                        level=config.level,
-                        k=1,
-                        exclude_ids=session_state.used_card_ids,
-                    )
-                    next_retrieval_ms = (time.perf_counter() - start_next) * 1000.0
-                    session_state.retrieval_latencies.append(next_retrieval_ms)
+                    await handle_candidate_answer(answer_text, source="text")
 
-                    if next_cards:
-                        next_card = next_cards[0].card
-                        session_state.advance_question(next_card)
-                        await session.say(f"Let me move on to question {session_state.main_question_index}.", allow_interruptions=True)
-                        await announce_question()
-                        await session.say(next_card.question, allow_interruptions=True)
-                    else:
-                        logger.warning("No unused interview cards remain; ending the session early.")
-                        await conclude_session(
-                            "We've reached the end of the available questions for this interview track. "
-                            "I've prepared your performance report.",
-                        )
+                event_loop.call_soon_threadsafe(lambda: spawn_task(process_typed()))
 
-        def schedule_evaluation() -> None:
-            task = event_loop.create_task(process_evaluation())
-            background_tasks.add(task)
+    await session.start(
+        agent=agent_instance,
+        room=ctx.room,
+        room_input_options=RoomInputOptions(),
+    )
 
-            def evaluation_finished(completed_task: asyncio.Task[None]) -> None:
-                background_tasks.discard(completed_task)
-                if completed_task.cancelled():
-                    return
-                error = completed_task.exception()
-                if error is not None:
-                    logger.error("Unhandled interview turn failure: %s", error, exc_info=error)
-
-            task.add_done_callback(evaluation_finished)
-
-        event_loop.call_soon_threadsafe(schedule_evaluation)
+    greeting = (
+        f"Hello! Welcome to InterviewPilot. I'm Sarah, your AI interview coach. "
+        f"Today we'll run a {config.interview_type.replace('_', ' ')} interview "
+        f"for a {config.level} role. Here is your first question."
+    )
+    await announce_question(
+        retrieval_ms=initial_retrieval_ms,
+        retrieved_context=initial_context,
+    )
+    await speak(f"{greeting} {first_card.question}")
 
 
 def start_health_server() -> None:
@@ -346,9 +484,6 @@ def start_health_server() -> None:
         port = int(port_str)
     except ValueError:
         return
-
-    from http.server import BaseHTTPRequestHandler, HTTPServer
-    import threading
 
     class HealthHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -371,7 +506,7 @@ def main() -> None:
     load_dotenv()
     settings = get_settings()
     settings.validate_runtime_credentials()
-    
+
     start_health_server()
     get_rag_pipeline()
 

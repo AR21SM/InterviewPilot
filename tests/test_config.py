@@ -48,3 +48,12 @@ def test_question_count_is_limited_to_matching_cards() -> None:
 
     assert available_count == 1
     assert adjusted.question_count == 1
+
+
+def test_candidate_context_normalization() -> None:
+    """Whitespace-only context becomes None while real resume text is preserved."""
+    empty_cfg = InterviewConfig.model_validate({"candidate_context": "   "})
+    assert empty_cfg.candidate_context is None
+
+    populated_cfg = InterviewConfig.model_validate({"candidate_context": "  Built Redis gateway  "})
+    assert populated_cfg.candidate_context == "Built Redis gateway"

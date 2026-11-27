@@ -1,8 +1,4 @@
-"""
-InterviewPilot - Interview Session State
-
-In-memory state management for active voice interview sessions.
-"""
+"""InterviewPilot - In-memory session state manager."""
 
 import logging
 from dataclasses import dataclass
@@ -34,7 +30,7 @@ class TurnRecord:
 class InterviewSessionState:
     """State manager for an active mock interview session."""
 
-    def __init__(self, session_id: str, config: InterviewConfig):
+    def __init__(self, session_id: str, config: InterviewConfig) -> None:
         self.session_id = session_id
         self.config = config
         self.started_at: datetime = datetime.now()
@@ -44,19 +40,38 @@ class InterviewSessionState:
         self.current_card: InterviewCard | None = None
         self.main_question_index: int = 0
         self.follow_up_used_for_current: bool = False
+        self.current_question_transcripts: list[str] = []
+        self.current_retrieval_ms: float = 0.0
 
         self.turns: list[TurnRecord] = []
         self.retrieval_latencies: list[float] = []
         self.evaluation_latencies: list[float] = []
 
-    def advance_question(self, card: InterviewCard) -> int:
+    def advance_question(self, card: InterviewCard, retrieval_ms: float = 0.0) -> int:
         """Advance to the next interview question card."""
         self.main_question_index += 1
         self.current_card = card
         self.used_card_ids.add(card.id)
         self.follow_up_used_for_current = False
-        logger.info(f"Session {self.session_id}: Advanced to question {self.main_question_index} (card '{card.id}')")
+        self.current_question_transcripts = []
+        self.current_retrieval_ms = retrieval_ms
+        if retrieval_ms > 0:
+            self.retrieval_latencies.append(retrieval_ms)
+        logger.info(
+            "Session %s: Advanced to question %d (card '%s')",
+            self.session_id,
+            self.main_question_index,
+            card.id,
+        )
         return self.main_question_index
+
+    def build_cumulative_transcript(self, latest_transcript: str) -> str:
+        """Combine prior answer and follow-up answer for holistic evaluation."""
+        cleaned = latest_transcript.strip()
+        if not self.current_question_transcripts:
+            return cleaned
+        prior = " ".join(self.current_question_transcripts)
+        return f"Initial Answer: {prior}\nFollow-Up Answer: {cleaned}"
 
     def record_turn_evaluation(
         self,
@@ -69,15 +84,19 @@ class InterviewSessionState:
         if not self.current_card:
             return
 
+        cleaned = candidate_transcript.strip()
+        if cleaned:
+            self.current_question_transcripts.append(cleaned)
+
         record = TurnRecord(
             question_number=self.main_question_index,
             card=self.current_card,
-            candidate_transcript=candidate_transcript,
+            candidate_transcript=cleaned,
             evaluation_event=evaluation_event,
             follow_up_asked=self.follow_up_used_for_current,
         )
         self.turns.append(record)
-        if retrieval_ms > 0:
+        if retrieval_ms > 0 and retrieval_ms not in self.retrieval_latencies:
             self.retrieval_latencies.append(retrieval_ms)
         if evaluation_ms > 0:
             self.evaluation_latencies.append(evaluation_ms)
@@ -97,9 +116,8 @@ class InterviewSessionState:
             self.ended_at = datetime.now()
         duration_seconds = (self.ended_at - self.started_at).total_seconds()
 
-        # Guard against sessions that ended with no evaluated turns
         if not self.turns:
-            logger.warning(f"Session {self.session_id} ended with no recorded turns.")
+            logger.warning("Session %s ended with no recorded turns.", self.session_id)
             return FinalReportEvent(
                 session_id=self.session_id,
                 interview_type=self.config.interview_type,
@@ -116,7 +134,6 @@ class InterviewSessionState:
                 average_evaluation_ms=0.0,
             )
 
-        # Group turns by main question_number to ensure 1 breakdown entry per main question card
         turns_by_question: dict[int, list[TurnRecord]] = {}
         for t in self.turns:
             turns_by_question.setdefault(t.question_number, []).append(t)
@@ -130,13 +147,17 @@ class InterviewSessionState:
             q_turns = turns_by_question[q_num]
             card = q_turns[0].card
 
-            # Extract successful evaluations for this main question (main + follow-up)
-            evals = [t.evaluation_event for t in q_turns if t.evaluation_event and t.evaluation_event.evaluation_status == "success"]
-            q_score = evals[-1].overall_score if evals else 0.0
+            evals = [
+                t.evaluation_event
+                for t in q_turns
+                if t.evaluation_event and t.evaluation_event.evaluation_status == "success"
+            ]
+            latest_eval = evals[-1] if evals else None
+            q_score = latest_eval.overall_score if latest_eval else 0.0
 
             question_scores.append(q_score)
 
-            combined_transcript = " | ".join(t.candidate_transcript for t in q_turns)
+            combined_transcript = " | ".join(t.candidate_transcript for t in q_turns if t.candidate_transcript)
             q_strengths = [s for e in evals for s in e.strengths]
             q_improvements = [imp for e in evals for imp in e.improvements]
 
@@ -151,6 +172,7 @@ class InterviewSessionState:
                     question_text=card.question,
                     candidate_transcript=combined_transcript,
                     overall_score=round(q_score, 1),
+                    criteria=latest_eval.criteria if latest_eval else [],
                     strengths=list(dict.fromkeys(q_strengths))[:2],
                     improvements=list(dict.fromkeys(q_improvements))[:2],
                 )

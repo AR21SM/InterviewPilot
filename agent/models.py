@@ -1,9 +1,4 @@
-"""
-InterviewPilot - Agent Pydantic Models
-
-Data schemas for interview configuration, structured response evaluation,
-and real-time event payloads streamed over LiveKit data channels.
-"""
+"""InterviewPilot - Agent Pydantic Models."""
 
 from typing import Any, Literal
 
@@ -20,6 +15,7 @@ class InterviewConfig(BaseModel):
     question_count: int = Field(default=3, ge=1, le=10)
     target_role: str | None = Field(default=None, max_length=100)
     focus_topic: str | None = Field(default=None, max_length=100)
+    candidate_context: str | None = Field(default=None, max_length=4000)
 
     @field_validator("interview_type", mode="before")
     @classmethod
@@ -48,6 +44,15 @@ class InterviewConfig(BaseModel):
         if isinstance(v, int) and 1 <= v <= 10:
             return v
         return 3
+
+    @field_validator("candidate_context", mode="before")
+    @classmethod
+    def normalize_candidate_context(cls, v: Any) -> str | None:
+        """Trim candidate resume/JD context and return None when empty."""
+        if isinstance(v, str):
+            cleaned = v.strip()
+            return cleaned[:4000] if cleaned else None
+        return None
 
 
 def fit_config_to_available_cards(
@@ -85,6 +90,14 @@ class AnswerEvaluation(BaseModel):
     strengths: list[str] = Field(..., max_length=2, description="Top 1-2 concise strengths")
     improvements: list[str] = Field(..., max_length=2, description="Top 1-2 concise improvement areas")
     follow_up_focus: str | None = Field(default=None, description="Weakest criterion or focus for follow-up")
+    spoken_feedback: str = Field(
+        default="",
+        description="One concise spoken coaching sentence in plain English (under 22 words, no markdown).",
+    )
+    targeted_follow_up: str | None = Field(
+        default=None,
+        description="One focused spoken follow-up question targeting the weakest criterion (under 28 words, no markdown), or null if all criteria are >= 4.",
+    )
     evaluation_status: Literal["success", "failed"] = Field(default="success")
 
 
@@ -101,13 +114,17 @@ class EvaluationEvent(BaseModel):
     strengths: list[str]
     improvements: list[str]
     follow_up_focus: str | None = None
+    spoken_feedback: str = ""
+    targeted_follow_up: str | None = None
+    retrieved_context: list[str] = Field(default_factory=list)
+    is_follow_up_turn: bool = False
     evaluation_status: str = "success"
     retrieval_ms: float = 0.0
     evaluation_ms: float = 0.0
 
 
 class QuestionStartedEvent(BaseModel):
-    """Payload streamed when the agent begins a new main interview question."""
+    """Payload streamed when the agent begins a new main interview question or follow-up."""
 
     version: int = Field(default=1)
     type: Literal["question_started"] = Field(default="question_started")
@@ -117,6 +134,19 @@ class QuestionStartedEvent(BaseModel):
     question_count: int
     question_title: str
     question_text: str
+    rubric_criteria: list[str] = Field(default_factory=list)
+    is_follow_up: bool = False
+    retrieval_ms: float = 0.0
+    retrieved_context: list[str] = Field(default_factory=list)
+
+
+class TranscriptEntryEvent(BaseModel):
+    """Payload streamed when a typed candidate answer or agent message should appear in transcript."""
+
+    version: int = Field(default=1)
+    type: Literal["transcript_entry"] = Field(default="transcript_entry")
+    speaker: Literal["candidate", "agent"]
+    text: str
 
 
 class QuestionReportEntry(BaseModel):
@@ -128,6 +158,7 @@ class QuestionReportEntry(BaseModel):
     question_text: str
     candidate_transcript: str
     overall_score: float
+    criteria: list[CriterionEvaluation] = Field(default_factory=list)
     strengths: list[str]
     improvements: list[str]
 

@@ -2,7 +2,10 @@
 
 import { motion } from "motion/react";
 
-const pixelFont = { fontFamily: "var(--font-geist-pixel-line), var(--font-pixel), var(--font-jetbrains), monospace" };
+const pixelFont = {
+  fontFamily:
+    "var(--font-geist-pixel-line), var(--font-pixel), var(--font-jetbrains), monospace",
+};
 const ease = [0.16, 1, 0.3, 1] as const;
 
 export function CtaSection({ onStartClick }: { onStartClick?: () => void }) {
@@ -17,7 +20,6 @@ export function CtaSection({ onStartClick }: { onStartClick?: () => void }) {
         >
           <div className="relative overflow-hidden rounded-lg border border-white/10 bg-[#070807]">
             <div className="grid min-h-[390px] lg:grid-cols-[1.35fr_.65fr]">
-              {/* Left Column */}
               <div className="flex flex-col justify-center border-b border-white/[.07] p-8 sm:p-12 lg:border-b-0 lg:border-r lg:p-16">
                 <p className="mb-5 font-mono text-[10px] uppercase tracking-[.2em] text-primary">
                   05 / Start your next practice round
@@ -30,10 +32,10 @@ export function CtaSection({ onStartClick }: { onStartClick?: () => void }) {
                 </h2>
               </div>
 
-              {/* Right Column */}
               <div className="flex flex-col justify-center p-8 sm:p-12">
                 <p className="text-base leading-7 text-white/50">
-                  Pick the conversation ahead of you and practice it out loud while the stakes are still low.
+                  Pick a track, optionally upload your PDF resume or paste a job
+                  description, and practice out loud or by typing.
                 </p>
                 <button
                   onClick={onStartClick}
@@ -42,7 +44,7 @@ export function CtaSection({ onStartClick }: { onStartClick?: () => void }) {
                   Start practice
                 </button>
                 <p className="mt-5 font-mono text-[9px] uppercase tracking-[.14em] text-white/25">
-                  No sign-up · Live voice · Focused session
+                  No sign-up · Live voice or text · Downloadable PDF report
                 </p>
               </div>
             </div>

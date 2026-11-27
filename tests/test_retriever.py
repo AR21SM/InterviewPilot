@@ -39,7 +39,6 @@ def test_retriever_filtering_and_exclusion() -> None:
 
     retriever = CardRetriever(ingestor=ingestor, vectorstore_manager=vectorstore)
 
-    # Search behavioral mid level
     excluded = {"b2"}
     results = retriever.retrieve_cards(
         query="behavioral question",

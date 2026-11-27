@@ -33,3 +33,19 @@
 {"query": "distributed web crawler URL frontier Bloom filter politeness", "category": "system_design", "level": "mid", "expected_card_ids": ["system_design_crawler_01"]}
 {"query": "deduplication of web pages host queue delay", "category": "system_design", "level": "junior", "expected_card_ids": ["system_design_crawler_01"]}
 {"query": "distributed key value store DynamoDB consistent hashing quorum", "category": "system_design", "level": "mid", "expected_card_ids": ["system_design_kv_store_01"]}
+
+{"query": "built an API edge proxy to throttle abusive clients and return 429 during traffic spikes", "category": "system_design", "level": "mid", "expected_card_ids": ["system_design_rate_limiter_01"]}
+{"query": "converting long marketing links into compact redirect URLs at scale", "category": "system_design", "level": "junior", "expected_card_ids": ["system_design_url_shortener_01"]}
+{"query": "sending mobile alerts across iOS Android and email reliably without dropping messages", "category": "system_design", "level": "mid", "expected_card_ids": ["system_design_notification_01"]}
+{"query": "low latency direct messaging with delivery receipts and online presence", "category": "system_design", "level": "mid", "expected_card_ids": ["system_design_chat_01"]}
+{"query": "indexing billions of internet pages politely without overwhelming target servers", "category": "system_design", "level": "mid", "expected_card_ids": ["system_design_crawler_01"]}
+{"query": "partitioning replicated storage nodes with tunable read and write consistency", "category": "system_design", "level": "mid", "expected_card_ids": ["system_design_kv_store_01"]}
+{"query": "evicting stale entries in constant time using hash lookup and node pointers", "category": "technical", "level": "mid", "expected_card_ids": ["technical_lru_cache_01"]}
+{"query": "finding an element quickly in a shifted ascending array", "category": "technical", "level": "junior", "expected_card_ids": ["technical_binary_search_01"]}
+{"query": "returning the most common items from a large stream efficiently", "category": "technical", "level": "mid", "expected_card_ids": ["technical_top_k_01"]}
+{"query": "checking whether module build prerequisites form an infinite loop", "category": "technical", "level": "mid", "expected_card_ids": ["technical_graph_cycle_01"]}
+{"query": "two worker threads stuck forever waiting on each others mutex locks", "category": "technical", "level": "mid", "expected_card_ids": ["technical_deadlock_01"]}
+{"query": "finding the deepest shared parent of two nodes in a hierarchy", "category": "technical", "level": "junior", "expected_card_ids": ["technical_lca_01"]}
+{"query": "shipping a feature when the spec was half written and nobody owned the architecture", "category": "behavioral", "level": "mid", "expected_card_ids": ["behavioral_ownership_01"]}
+{"query": "my teammate preferred GraphQL while I preferred REST so we benchmarked both", "category": "behavioral", "level": "mid", "expected_card_ids": ["behavioral_conflict_01"]}
+{"query": "our release broke checkout in production and I led the incident root cause writeup", "category": "behavioral", "level": "mid", "expected_card_ids": ["behavioral_failure_01"]}

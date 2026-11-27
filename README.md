@@ -1,98 +1,57 @@
 # InterviewPilot
 
-> Real-time voice AI interview coach with rubric-grounded RAG, structured evaluation, and adaptive follow-ups.
+> Real-time voice and text mock interview coach with Hybrid RAG (BGE + BM25 RRF), per-session PDF Resume/JD grounding, deterministic weighted rubric scoring, and downloadable PDF reports.
 
-InterviewPilot conducts live mock interviews over WebRTC using LiveKit. Candidate responses are transcribed, evaluated against question-specific weighted rubrics, scored deterministically in Python, and streamed back to a Next.js interface as structured feedback. All hosted inference is routed through Groq; vector embeddings are computed locally via sentence-transformers and indexed in ChromaDB.
+InterviewPilot conducts mock software engineering interviews over LiveKit WebRTC with a built-in typed answer bar and scratchpad for quiet or noisy environments. Candidate responses are evaluated against question-specific weighted rubrics into strict Pydantic schemas, scored deterministically in Python, and streamed live to a Next.js studio with downloadable multi-page PDF reports.
 
 ---
 
-## Architecture Diagram
+## Architecture
 
 ```text
-Browser / Next.js
+Browser / Next.js Studio
+ ├── Setup Modal (Track, Level, Role, Optional PDF Resume / JD Upload)
+ ├── Live WebRTC Voice (LiveKit) + Typed Answer + Notes Scratchpad
+ └── Ephemeral Session Report Modal + PDF Export (jsPDF)
       │
-      │ WebRTC
       ▼
-LiveKit Cloud
+LiveKit Cloud (Audio + Reliable JSON Data Channel)
       │
       ▼
-Python Voice Agent
- ├── Silero VAD
- ├── Groq Whisper STT
- ├── Groq LLM (openai/gpt-oss-120b)
- ├── Interview Session State
- ├── RAG Retriever
- │    └── BGE Embeddings → ChromaDB → Interview Cards
- └── Structured Evaluator
-          │
-          ▼
-   Deterministic Python Score
-          │
-          ▼
-   LiveKit Data Events
-          │
-          ▼
- Next.js Feedback UI
+Python Voice Agent (Single-Brain InterviewAgent)
+ ├── Silero VAD + Groq Whisper STT (whisper-large-v3-turbo)
+ ├── Hybrid Card RAG (Local BGE Embeddings + Okapi BM25 via RRF)
+ ├── Per-Session Candidate Context RAG (Resume / JD Chunks)
+ ├── Structured Evaluator (Groq openai/gpt-oss-120b + JSON Fallback Retry)
+ ├── Deterministic Python Weighted Scorer (1-10 Scale)
+ ├── Cumulative Follow-Up State Machine (Initial + Follow-Up Re-Scoring)
+ └── Groq Orpheus TTS (canopylabs/orpheus-v1-english + Text Fallback)
 ```
 
 ---
 
-## Engineering Highlights
+## Key Features
 
-- **Low-Latency Voice Pipeline**: Real-time WebRTC audio streaming powered by LiveKit Agents, Silero VAD, Groq Whisper STT, and Groq TTS.
-- **Rubric-Grounded RAG**: Knowledge base of 18 atomic JSON interview cards across Behavioral, Technical Reasoning, and System Design tracks with hash-based index freshness checking.
-- **Structured LLM Evaluation**: Candidate spoken transcripts are evaluated against card-specific rubric criteria using Pydantic schemas on `openai/gpt-oss-120b`.
-- **Deterministic Python Scoring**: Overall 1–10 scores are computed deterministically in Python using rubric weights, enforcing full rubric denominators to prevent score inflation.
-- **In-Memory Session State**: Session state tracks main question indices, turn history, and adaptive follow-up state without database overhead.
-- **Adaptive Probing**: Evaluates candidate responses to identify weak criteria ($\le 3/5$) and asks focused follow-up questions targeting the specific weak area.
-- **Real-Time Data Streaming**: Streams versioned JSON data packets live over LiveKit data channels to update web UI score panels and feedback cards.
-- **Retrieval Benchmark Suite**: Curated 35-case benchmark measuring Hit@1, Hit@3, MRR, and warm retrieval query latency.
-- **Automated Quality Gate**: Comprehensive test suite (`pytest`) and strict typechecking (`mypy`, `tsc`) on CI.
-
----
-
-## How an Interview Turn Works
-
-1. **Configuration**: Session config selects interview track (Behavioral, Technical, or System Design), experience level (`intern`, `junior`, `mid`), question count, and optional focus topic.
-2. **Card Retrieval**: RAG retriever retrieves an unused interview card matching the category and level using local BGE embeddings (`BAAI/bge-small-en-v1.5`) in ChromaDB.
-3. **Question Spoken**: Voice agent asks the card's exact interview question verbally via Groq TTS.
-4. **Speech Transcription**: Candidate responds verbally through browser microphone; Silero VAD detects end of speech and Groq Whisper Large V3 Turbo generates transcript text.
-5. **Structured Evaluation**: Evaluator model (`openai/gpt-oss-120b`) parses transcript against card rubric criteria, outputting evidence snippets and 1–5 scores.
-6. **Deterministic Scoring**: Python calculates the normalized 1–10 overall score using rubric criterion weights and full denominator enforcement.
-7. **Live Feedback Streamed**: Data event (`type: "answer_evaluated"`) streams over LiveKit data channel to update web client score and feedback UI.
-8. **Adaptive Follow-Up**: If a criterion score is weak ($\le 3/5$), the agent asks a targeted adaptive follow-up prompt before advancing to the next main question.
-9. **Session Completion**: Advances turns until configured question count is reached, then streams the final report (`type: "session_completed"`).
+- **Single-Brain Voice Orchestration**: Uses `InterviewAgent.on_user_turn_completed` with `StopResponse`, generous endpointing (`1.6s-4.5s`), and a 4-word noise guard so the interviewer never talks over herself or scores short pauses.
+- **Voice + Text + Scratchpad**: Speak naturally over LiveKit WebRTC, or type answers and scratchpad notes directly into the same evaluation pipeline.
+- **Two-Layer Hybrid RAG**:
+  - **Knowledge Base Retrieval**: Combines local BGE dense search (`BAAI/bge-small-en-v1.5` in ChromaDB) with Okapi BM25 via Reciprocal Rank Fusion (RRF) across 18 rubric-backed cards (Behavioral, Technical Reasoning, System Design).
+  - **PDF Resume / Job Description Grounding**: Upload a `.pdf` resume (parsed via `unpdf`) or paste a job description; InterviewPilot chunks and indexes it in session memory to tailor question selection and follow-up probes.
+- **Deterministic Weighted Scoring**: Groq evaluates each rubric criterion on a `1-5` scale with verbatim transcript quotes (with automatic `json_object` retry fallback); Python computes the weighted `1-10` score enforcing the full rubric denominator.
+- **Cumulative Follow-Ups**: If any criterion scores `<= 3/5`, the interviewer asks one targeted follow-up and re-evaluates the combined initial + follow-up response holistically so filling a gap improves the score.
+- **Clean PDF Reports & Ephemeral Sessions**: Finish early or complete all questions to inspect the criterion-by-criterion summary and download a formatted A4 PDF report. No session history is persisted after closing.
 
 ---
 
-## Groq & Provider Architecture
+## Measured Retrieval Quality (50-Case Ablation)
 
-All hosted model inference (LLM, STT, TTS) is routed through **Groq** APIs. Vector embeddings are generated locally on CPU using HuggingFace sentence-transformers (`BAAI/bge-small-en-v1.5`). No OpenAI API key is required.
+Evaluated across 50 test cases (including 15 paraphrased, zero-keyword-overlap resume and scenario queries):
 
-```env
-GROQ_API_KEY=your_groq_api_key
-GROQ_LLM_MODEL=openai/gpt-oss-120b
-GROQ_STT_MODEL=whisper-large-v3-turbo
-GROQ_TTS_MODEL=canopylabs/orpheus-v1-english
-GROQ_TTS_VOICE=autumn
-
-EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
-```
-
----
-
-## Measured Retrieval Quality
-
-Retrieval benchmark evaluated against 35 curated test cases across tracks and experience levels:
-
-| Metric | Measured Result |
-| :--- | :--- |
-| **Total Test Cases** | 35 |
-| **Hit@1 Accuracy** | 94.29% |
-| **Hit@3 Accuracy** | 100.00% |
-| **Mean Reciprocal Rank (MRR)** | 0.9714 |
-| **Mean Retrieval Latency (Warm)** | 30.0 ms |
-| **p95 Retrieval Latency (Warm)** | 38.08 ms |
+| Mode | Hit@1 | Hit@3 | MRR | Mean Latency | p95 Latency |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **BM25 Only** | 86.00% | 100.00% | 0.9233 | 0.73 ms | 0.98 ms |
+| **Dense Only (BGE)** | 90.00% | 98.00% | 0.9400 | 22.68 ms | 25.28 ms |
+| **Hybrid RRF (BGE + BM25)** | **92.00%** | **100.00%** | **0.9567** | **20.98 ms** | **25.42 ms** |
 
 *Reproduce locally using `uv run python scripts/evaluate_retrieval.py`.*
 
@@ -102,26 +61,16 @@ Retrieval benchmark evaluated against 35 curated test cases across tracks and ex
 
 ```text
 InterviewPilot/
-├── agent/        # Real-time voice agent worker, evaluator, and session state
-├── rag/          # Interview card ingestion, BGE vector embeddings, and retrieval
-├── knowledge/    # Structured rubric-backed JSON interview cards (18 cards)
-├── evals/        # Retrieval evaluation cases and benchmark output
-├── scripts/      # Retrieval benchmark runner
+├── agent/        # Single-brain LiveKit voice worker, structured evaluator, session state
+├── rag/          # Card ingestion, ChromaDB BGE vectorstore, BM25 + RRF hybrid retriever, resume/JD context store
+├── knowledge/    # 18 structured rubric-backed JSON interview cards (6 per track)
+├── evals/        # 50-case retrieval benchmark cases and ablation output
+├── scripts/      # Retrieval ablation benchmark runner
 ├── tests/        # Pytest unit test suite
-├── frontend/     # Next.js 16 real-time voice interface
-├── LICENSE       # MIT License
-└── .github/      # CI workflow
+├── frontend/     # Next.js 16 landing page, session/PDF APIs, and live interview studio
+├── Dockerfile    # Production container with pre-cached BGE model weights
+└── .github/      # CI workflow (Ruff, Mypy, Pytest, ESLint, TypeScript, Next.js build)
 ```
-
----
-
-## Tech Stack
-
-- **Frontend**: Next.js 16, React 19, TypeScript, LiveKit React Components, Tailwind CSS, Framer Motion
-- **Voice & Transport**: LiveKit Cloud / Agents, Silero VAD, Groq Whisper STT, Groq Orpheus TTS
-- **Interviewer & Evaluator**: Groq GPT-OSS 120B (`openai/gpt-oss-120b`), Pydantic Structured Outputs
-- **RAG & Embeddings**: Sentence-Transformers (`BAAI/bge-small-en-v1.5`), ChromaDB
-- **Tooling & CI**: `uv`, Pytest, Ruff, Mypy, ESLint, TypeScript, Docker, GitHub Actions
 
 ---
 
@@ -149,10 +98,7 @@ CHROMA_PERSIST_DIR=./data/chroma
 ### 2. Backend Setup (Python)
 
 ```bash
-# Install dependencies with dev extras
 uv sync --extra dev
-
-# Run Python voice agent worker
 uv run python -m agent.main start
 ```
 
@@ -164,21 +110,17 @@ npm ci
 npm run dev
 ```
 
-Open `http://localhost:3000` to configure and launch a voice session.
+Open `http://localhost:3000` to configure and start a session.
 
 ---
 
 ## Tests & Quality Checks
 
-Run the automated test suite and static type checking:
-
 ```bash
-# Python lint, typecheck & tests
 uv run ruff check .
-uv run mypy agent/config.py agent/models.py agent/session_state.py agent/evaluator.py agent/llm_provider.py agent/main.py rag/models.py rag/ingest.py rag/vectorstore.py rag/retriever.py tests/test_cards.py tests/test_config.py tests/test_evaluator.py tests/test_retriever.py tests/test_session_state.py
+uv run mypy agent/config.py agent/models.py agent/session_state.py agent/evaluator.py agent/llm_provider.py agent/main.py rag/models.py rag/ingest.py rag/vectorstore.py rag/context_store.py rag/retriever.py tests/test_cards.py tests/test_config.py tests/test_evaluator.py tests/test_retriever.py tests/test_session_state.py tests/test_context_rag.py
 uv run pytest
 
-# Frontend quality checks
 cd frontend
 npm run lint
 npm run typecheck
@@ -187,22 +129,14 @@ npm run build
 
 ---
 
-## System Limitations
+## Known Limitations
 
-- **In-Memory Session State**: Session state is maintained in-memory for the duration of the LiveKit room. Session records do not persist across server restarts.
-- **Verbal Technical Mode**: Technical reasoning mode evaluates verbal problem clarification, data structures, and Big-O complexity rather than executing code in an IDE sandbox.
-- **Local Embedding Download**: On the first run, the local BGE embedding model (~130MB) is cached locally by HuggingFace sentence-transformers.
-
----
-
-## Security Note
-
-- API keys and LiveKit secrets are stored strictly server-side.
-- Spoken candidate transcripts are isolated as untrusted data inputs during LLM evaluation.
-- Overall candidate scores are calculated deterministically in Python outside the LLM.
+- **Ephemeral Sessions**: Active session state lives in worker memory and is cleared when the session ends; export the PDF report before leaving.
+- **Verbal Technical Mode**: Technical reasoning evaluates spoken data structure selection, Big-O analysis, and edge cases rather than executing code in an IDE sandbox.
+- **Intern System Design Pool**: Only 1 System Design card currently targets `intern` level (`url_shortener`); the worker automatically adjusts the session length to available matching cards.
 
 ---
 
 ## License
 
-MIT License. See [LICENSE](file:///c:/dev_active/InterviewPilot/LICENSE) file for full text.
+MIT License. See [LICENSE](file:///c:/dev_active/InterviewPilot/LICENSE).
